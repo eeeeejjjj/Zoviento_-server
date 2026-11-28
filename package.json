@@ -1,0 +1,17 @@
+{
+  "name": "pinkgrey-chat-backend",
+  "version": "36.0.0",
+  "description": "Pinkgrey Chat API - Firebase auth, MongoDB text/URLs, Cloudinary media",
+  "main": "index.js",
+  "scripts": { "start": "node index.js" },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true,
+  "dependencies": {
+    "cloudinary": "^2.5.1",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "mongodb": "^6.12.0",
+    "ws": "^8.18.0"
+  }
+}
