@@ -586,11 +586,47 @@ async function chatOut(chat, req) {
   } else { o.name = chat.name; o.group = groupOut(chat, me); }
   return o;
 }
+// Batched version of chatOut for the chat list: peers, friendships, blocks, senders and media are each loaded ONCE for all chats.
+async function chatsOut(list, req) {
+  const me = req.user._id, unl = (req.session && req.session.unlocks) || {}, peerIds = [];
+  list.forEach((c) => { if (c.kind === 'dm') { const o = live(c).find((m) => m.uid !== me); if (o) peerIds.push(o.uid); } });
+  const [pus, frs, bls] = await Promise.all([
+    peerIds.length ? U.find({ _id: { $in: peerIds } }).toArray() : [],
+    peerIds.length ? FR.find({ _id: { $in: peerIds.map((p) => pairKey(me, p)) } }).toArray() : [],
+    peerIds.length ? BL.find({ _id: { $in: peerIds.map((p) => me + ':' + p) } }).toArray() : [],
+  ]);
+  const pm = new Map(pus.map((u) => [u._id, u])), fs = new Set(frs.map((f) => f._id)), bs = new Set(bls.map((b) => b._id));
+  const per = await Promise.all(list.map(async (chat) => {
+    const mem = memOf(chat, me), cb = mem.clearedBefore || 0, locked = !!mem.locked && !(unl[chat._id] > now());
+    const [lm, uc] = await Promise.all([
+      locked ? [] : MSG.find({ $and: visConds(chat._id, me, cb) }).sort({ ts: -1, _id: -1 }).limit(1).toArray(),
+      MSG.countDocuments({ $and: [...visConds(chat._id, me, Math.max(cb, mem.lastRead || 0)), { senderId: { $ne: me } }, { deleted: { $ne: true } }] }, { limit: 999 }),
+    ]);
+    return { chat, mem, lm: lm[0] || null, uc };
+  }));
+  const msgs = per.map((x) => x.lm).filter(Boolean), uids = new Set(msgs.map((m) => m.senderId));
+  msgs.forEach((m) => m.todo && m.todo.items.forEach((i) => i.doneBy && uids.add(i.doneBy)));
+  const mids = [...new Set(msgs.flatMap((m) => (m.deleted ? [] : mediaIdsOf(m))))];
+  const [us, ms] = await Promise.all([
+    uids.size ? U.find({ _id: { $in: [...uids] } }, { projection: { first: 1, last: 1 } }).toArray() : [],
+    mids.length ? MED.find({ _id: { $in: mids } }).toArray() : [],
+  ]);
+  const nm = new Map(us.map((u) => [u._id, fullName(u)])), mm = new Map(ms.map((x) => [x._id, x]));
+  return per.map(({ chat, mem, lm, uc }) => {
+    const unread = mem.manualUnread ? Math.max(1, uc) : uc;
+    const o = { id: chat._id, kind: chat.kind, lastMessage: lm ? msgOut(lm, me, nm, mm, chat) : null, unread, pinned: !!mem.pinned, muted: !!mem.muted, locked: !!mem.locked, theme: mem.theme == null ? null : mem.theme, disappearingMs: chat.disappearingMs || 0, pinnedMessageId: chat.pinnedMessageId || null, createdAt: chat.createdAt };
+    if (chat.kind === 'dm') {
+      const other = live(chat).find((m) => m.uid !== me), pu = other && pm.get(other.uid);
+      o.name = fullName(pu); o.peer = pu ? pub(pu, me, fs.has(pairKey(me, pu._id)), bs.has(me + ':' + pu._id)) : null;
+    } else { o.name = chat.name; o.group = groupOut(chat, me); }
+    return o;
+  });
+}
 api.get('/chats', auth, wrap(async (req, res) => {
   const me = req.user._id;
   const l = await C.find({ members: { $elemMatch: { uid: me, left: { $ne: true } } } }).toArray();
   const vis = l.filter((c) => { const m = memOf(c, me); return c.kind === 'group' || (!m.hidden && c.lastMessageAt); });
-  const out = await Promise.all(vis.map((c) => chatOut(c, req)));
+  const out = await chatsOut(vis, req);
   out.sort((a, b) => (b.pinned - a.pinned) || ((b.lastMessage ? b.lastMessage.ts : b.createdAt) - (a.lastMessage ? a.lastMessage.ts : a.createdAt)));
   res.json({ items: out, nextCursor: null });
 }));
@@ -717,12 +753,14 @@ function statusOf(m, chat) {
   if (chat.kind === 'dm') return (m.readBy || []).length ? 'read' : (m.deliveredTo || []).length ? 'delivered' : 'sent';
   return (m.deliveredTo || []).length ? 'delivered' : 'sent';
 }
+// Cloudinary resizes on the fly: bubbles load a small, compressed copy instead of the full-size original.
+const thumbOf = (x) => (x && x.kind === 'image' && x.url && x.url.includes('/upload/')) ? x.url.replace('/upload/', '/upload/c_limit,w_720,q_auto,f_auto/') : null;
 function msgOut(m, me, nm, mm, chat) {
   const base = { id: m._id, chatId: m.chatId, senderId: m.senderId, senderName: nm.get(m.senderId) || 'Deleted user', ts: m.ts, kind: m.kind };
   if (m.deleted) return { ...base, kind: 'text', deleted: true };
   const o = { ...base, text: m.text || '', replyTo: m.replyTo ? { id: m.replyTo.id, senderName: m.replyTo.senderName, preview: m.replyTo.preview } : null, forwarded: !!m.forwarded, reactions: reactOut(m, me), starred: (m.starredBy || []).includes(me), topic: m.topic || null, exp: m.exp || null, deleted: false };
   if (chat && m.senderId === me) o.status = statusOf(m, chat);
-  if (m.kind === 'media') o.media = (m.mediaIds || []).map((i) => mm.get(i)).filter(Boolean).map((x) => ({ id: x._id, type: x.kind, url: x.url, poster: x.poster || null, w: x.w || null, h: x.h || null, dur: x.dur || null }));
+  if (m.kind === 'media') o.media = (m.mediaIds || []).map((i) => mm.get(i)).filter(Boolean).map((x) => ({ id: x._id, type: x.kind, url: x.url, poster: x.poster || null, thumb: thumbOf(x), w: x.w || null, h: x.h || null, dur: x.dur || null }));
   if (m.kind === 'voice') { const x = mm.get(m.voice.mediaId); o.voice = { url: x ? x.url : null, dur: m.voice.dur, peaks: m.voice.peaks }; }
   if (m.kind === 'doc') { const x = mm.get(m.doc.mediaId); o.doc = x ? { id: x._id, name: x.name, size: x.size, mime: x.mime, url: x.url } : null; }
   if (m.kind === 'poll') { const v = m.poll.votes || {}, mine = v[me] || []; o.poll = { q: m.poll.q, multi: m.poll.multi, options: m.poll.options.map((t, i) => ({ t, count: Object.values(v).filter((a) => a.includes(i)).length, voted: mine.includes(i) })), myVotes: mine }; }
@@ -824,11 +862,15 @@ api.get('/chats/:id/messages', auth, wrap(async (req, res) => {
   const conds = visConds(chat._id, me, mem.clearedBefore);
   if (chat.kind === 'group' && (chat.topics || []).length > 1) { const t = String(req.query.topic || 'General'); conds.push(t === 'General' ? { topic: { $in: [null, 'General'] } } : { topic: t }); }
   if (req.query.before) { const c = decCur(req.query.before); conds.push({ $or: [{ ts: { $lt: c.ts } }, { ts: c.ts, _id: { $lt: c.id } }] }); }
-  const l = await MSG.find({ $and: conds }).sort({ ts: -1, _id: -1 }).limit(limit + 1).toArray();
-  const more = l.length > limit; if (more) l.pop();
+  // ?after=<ms>: the app already has older messages saved on the device, so send only what is new (oldest first).
+  if (!req.query.before && req.query.beforeTs) conds.push({ ts: { $lte: Math.max(0, +req.query.beforeTs || 0) } }); // paging back from a message the app already saved
+  const asc = !req.query.before && !req.query.beforeTs && req.query.after != null && req.query.after !== '', lim = asc ? 200 : limit;
+  if (asc) conds.push({ ts: { $gt: Math.max(0, +req.query.after || 0) } });
+  const l = await MSG.find({ $and: conds }).sort(asc ? { ts: 1, _id: 1 } : { ts: -1, _id: -1 }).limit(lim + 1).toArray();
+  const more = l.length > lim; if (more) l.pop();
   const inc = l.filter((m) => m.senderId !== me && !(m.deliveredTo || []).includes(me)).map((m) => m._id);
   if (inc.length) MSG.updateMany({ _id: { $in: inc } }, { $addToSet: { deliveredTo: me } }).catch(() => {});
-  res.json({ items: await hydrate(l, me, chat), nextCursor: more ? encCur(l[l.length - 1]) : null });
+  res.json({ items: await hydrate(l, me, chat), nextCursor: !asc && more ? encCur(l[l.length - 1]) : null, ...(asc ? { more } : {}) });
 }));
 async function loadMsg(req, id, allowDeleted) {
   const m = await MSG.findOne({ _id: String(id) }), chat = m && (await C.findOne({ _id: m.chatId })), mem = chat && memOf(chat, req.user._id);
@@ -1005,7 +1047,7 @@ api.post('/uploads/init', auth, rl('upinit', 200, 3600e3, 'user'), wrap(async (r
   await UP.insertOne(up);
   res.status(201).json({ uploadId: up._id, method: 'POST', url: 'https://api.cloudinary.com/v1_1/' + CONFIG.CLOUDINARY.cloud_name + '/' + rt + '/upload', resourceType: rt, fields: { ...params, api_key: CONFIG.CLOUDINARY.api_key, signature }, expiresAt: now() + 3600e3, maxSize: LIMIT[kind] });
 }));
-const mediaStatus = (m) => ({ mediaId: m._id, status: m.status, url: m.url, poster: m.poster || null, w: m.w || null, h: m.h || null, dur: m.dur || null, kind: m.kind });
+const mediaStatus = (m) => ({ mediaId: m._id, status: m.status, url: m.url, thumb: thumbOf(m), poster: m.poster || null, w: m.w || null, h: m.h || null, dur: m.dur || null, kind: m.kind });
 api.post('/uploads/:id/complete', auth, wrap(async (req, res) => {
   strictBody(req, []); const me = req.user._id, up = await UP.findOne({ _id: req.params.id, uid: me });
   if (!up) fail(404, 'not_found', 'Upload not found.');
@@ -1021,7 +1063,7 @@ api.post('/uploads/:id/complete', auth, wrap(async (req, res) => {
   if (up.kind === 'audio' && dur && dur > (up.purpose === 'story_voice' ? 30.5 : 900)) await reject('That audio is too long.');
   let url = r.secure_url; if (up.kind === 'image' && ['heic', 'heif', 'avif'].includes(fmt)) url = cloudinary.url(up.publicId, { resource_type: 'image', format: 'jpg', secure: true, version: r.version });
   const ctx = (r.context && r.context.custom) || {};
-  const med = { _id: rid('med'), ownerId: me, purpose: up.purpose, kind: up.kind, url, poster: up.kind === 'video' ? cloudinary.url(up.publicId, { resource_type: 'video', format: 'jpg', secure: true }) : null, w: r.width || null, h: r.height || null, dur, size: r.bytes, name: up.name, mime: up.mime, publicId: up.publicId, resourceType: up.resourceType, chatId: up.chatId, caption: ctx.caption || up.caption || '', mood: ctx.mood || up.mood || '', status: 'ready', attached: false, refs: 0, created: now() };
+  const med = { _id: rid('med'), ownerId: me, purpose: up.purpose, kind: up.kind, url, poster: up.kind === 'video' ? cloudinary.url(up.publicId, { resource_type: 'video', format: 'jpg', secure: true, transformation: [{ width: 720, crop: 'limit', start_offset: 0 }] }) : null, w: r.width || null, h: r.height || null, dur, size: r.bytes, name: up.name, mime: up.mime, publicId: up.publicId, resourceType: up.resourceType, chatId: up.chatId, caption: ctx.caption || up.caption || '', mood: ctx.mood || up.mood || '', status: 'ready', attached: false, refs: 0, created: now() };
   await MED.insertOne(med); await UP.updateOne({ _id: up._id }, { $set: { mediaId: med._id } });
   res.json(mediaStatus(med));
 }));
@@ -1164,7 +1206,7 @@ async function storiesOut(list, me) {
   const cc = new Map((await SC.aggregate([{ $match: { storyId: { $in: list.map((s) => s._id) } } }, { $group: { _id: '$storyId', n: { $sum: 1 } } }]).toArray()).map((x) => [x._id, x.n]));
   return list.map((s) => {
     const m = s.mediaId ? mm.get(s.mediaId) : null, o = { id: s._id, userId: s.userId, name: nm.get(s.userId) || '', kind: s.kind, text: s.text || '', bg: s.bg == null ? null : s.bg, mood: s.mood || null, ts: s.ts, expiresAt: s.expiresAt, likes: s.likes.length, liked: s.likes.includes(me), comments: cc.get(s._id) || 0, viewed: s.userId === me || s.views.some((v) => v.uid === me) };
-    if (s.kind === 'media' && m) o.media = { type: m.kind, url: m.url, poster: m.poster || null, dur: m.dur || null };
+    if (s.kind === 'media' && m) o.media = { type: m.kind, url: m.url, thumb: thumbOf(m), poster: m.poster || null, w: m.w || null, h: m.h || null, dur: m.dur || null };
     if (s.kind === 'audio' && m) o.audio = { url: m.url, dur: m.dur || 0, peaks: s.peaks || [] };
     if (s.userId === me) o.views = s.views.length;
     return o;
