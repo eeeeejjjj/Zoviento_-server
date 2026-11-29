@@ -33,7 +33,12 @@ const CONFIG = {
   },
   // Websites allowed to call this API from a browser. Add your front-end URL here once it is hosted.
   // (Same-origin calls, e.g. the front end served by this very server, always work.)
-  ALLOWED_ORIGINS: ['http://localhost:3000', 'http://localhost:5500', 'http://127.0.0.1:5500', 'http://localhost:8080'],
+  // Extra websites allowed to call this API. Any localhost / 127.0.0.1 port is ALWAYS allowed (so local testing just works),
+  // and so is a page opened straight from disk (file://, which browsers send as the origin "null").
+  // Put your hosted front-end here, e.g. 'https://your-site.netlify.app'. You can also set ALLOWED_ORIGINS on Render
+  // as a comma separated list instead of editing this file.
+  ALLOWED_ORIGINS: ['http://localhost:3000', 'http://localhost:5500', 'http://127.0.0.1:5500', 'http://localhost:8080']
+    .concat(String(process.env.ALLOWED_ORIGINS || '').split(',').map((x) => x.trim()).filter(Boolean)),
   APP_URL: 'https://pinkgrey.chat', // used only to build group invite links; change to your front-end URL
   STORY_TTL_HOURS: 24,
   TRANSLATE_API_KEY: '', // optional Google Cloud Translation key; empty = free MyMemory fallback
@@ -246,7 +251,14 @@ app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 const sameHost = (req) => { try { return new URL(req.headers.origin).host === req.headers.host; } catch { return false; } };
-const originOk = (req) => !req.headers.origin || CONFIG.ALLOWED_ORIGINS.includes(req.headers.origin) || sameHost(req);
+const originAllowed = (o) => {
+  if (!o) return true;
+  if (o === 'null') return true; // page opened from a local file
+  if (CONFIG.ALLOWED_ORIGINS.includes(o)) return true;
+  try { const u = new URL(o); if (['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)) return true; } catch { /* ignore */ }
+  return false;
+};
+const originOk = (req) => originAllowed(req.headers.origin) || sameHost(req);
 app.use((req, res, next) => {
   res.set('Cache-Control', 'no-store');
   const o = req.headers.origin;
@@ -1361,7 +1373,7 @@ function startWs(server) {
   server.on('upgrade', (req, socket, head) => {
     if (!String(req.url).startsWith('/api/v1/ws')) return socket.destroy();
     const o = req.headers.origin;
-    if (o && !CONFIG.ALLOWED_ORIGINS.includes(o)) { let same = false; try { same = new URL(o).host === req.headers.host; } catch {} if (!same) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return socket.destroy(); } }
+    if (o && !originAllowed(o)) { let same = false; try { same = new URL(o).host === req.headers.host; } catch {} if (!same) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); return socket.destroy(); } }
     wss.handleUpgrade(req, socket, head, (ws) => onConn(ws, req));
   });
   async function onConn(ws, req) {
