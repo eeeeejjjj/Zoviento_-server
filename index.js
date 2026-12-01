@@ -121,7 +121,7 @@ const COUNTRIES = new Set('AF AL DZ AD AO AG AR AM AU AT AZ BS BH BD BB BY BE BZ
 const REACTIONS = ['\u{1F44D}', '\u2764\uFE0F', '\u{1F602}', '\u{1F62E}', '\u{1F622}', '\u{1F64F}', '\u{1F525}', '\u{1F389}'];
 const MOODS = ['\u{1F60E} Chill', '\u{1F525} Hyped', '\u{1F634} Tired', '\u{1F970} Loved', '\u{1F389} Party'];
 const DISAPPEAR = [0, 86400000, 604800000, 7776000000];
-const DELETE_WINDOW = 86400000;
+const DELETE_WINDOW = 172800000; // 48 hours: the only way to delete a message is "delete for everyone"
 
 const vEmail = (v) => { const e = text(v, 'email', { max: 80 }).toLowerCase(); if (!RX_EMAIL.test(e)) fail(422, 'invalid_email', 'Enter a valid email address.', { fields: { email: 'Invalid' } }); return e; };
 const vFirst = (v) => { const s = text(v, 'first', { max: 30, names: true }); if (!RX_NAME.test(s)) vErr('first', 'Invalid name'); return s; };
@@ -175,7 +175,7 @@ async function initDb() {
     S.createIndex({ uid: 1 }), S.createIndex({ expires: 1 }, { expireAfterSeconds: 0 }),
     C.createIndex({ 'members.uid': 1 }), C.createIndex({ dmKey: 1 }, { unique: true, partialFilterExpression: { dmKey: { $type: 'string' } } }),
     C.createIndex({ inviteToken: 1 }, { unique: true, partialFilterExpression: { inviteToken: { $type: 'string' } } }), C.createIndex({ kind: 1, discoverable: 1, nameLower: 1 }),
-    MSG.createIndex({ chatId: 1, ts: -1, _id: -1 }), MSG.createIndex({ senderId: 1, clientId: 1 }, { unique: true }), MSG.createIndex({ exp: 1 }, { partialFilterExpression: { exp: { $type: 'number' } } }),
+    MSG.createIndex({ chatId: 1, ts: -1, _id: -1 }), MSG.createIndex({ chatId: 1, upd: 1 }), MSG.createIndex({ senderId: 1, clientId: 1 }, { unique: true }), MSG.createIndex({ exp: 1 }, { partialFilterExpression: { exp: { $type: 'number' } } }),
     MSG.createIndex({ starredBy: 1 }), MSG.createIndex({ deleted: 1, ts: 1 }),
     MED.createIndex({ ownerId: 1 }), MED.createIndex({ chatId: 1 }), MED.createIndex({ attached: 1, created: 1 }),
     UP.createIndex({ created: 1 }, { expireAfterSeconds: 172800 }),
@@ -565,7 +565,7 @@ async function getChat(req, id, unlocked = true) {
   if (unlocked) assertUnlocked(req, chat, mem);
   return { chat, mem };
 }
-const visConds = (chatId, me, cb) => [{ chatId }, { hiddenFor: { $ne: me } }, { ts: { $gt: cb || 0 } }, { $or: [{ exp: null }, { exp: { $gt: now() } }] }];
+const visConds = (chatId, me, cb) => [{ chatId }, { ts: { $gt: cb || 0 } }, { $or: [{ exp: null }, { exp: { $gt: now() } }] }];
 
 function groupOut(chat, me) {
   const m = memOf(chat, me), roles = {};
@@ -577,7 +577,7 @@ async function chatOut(chat, req) {
   const locked = !!mem.locked && !(req.session.unlocks && req.session.unlocks[chat._id] > now());
   let last = null;
   if (!locked) { const lm = await MSG.find({ $and: visConds(chat._id, me, cb) }).sort({ ts: -1, _id: -1 }).limit(1).toArray(); if (lm[0]) last = (await hydrate(lm, me, chat))[0]; }
-  let unread = await MSG.countDocuments({ $and: [...visConds(chat._id, me, Math.max(cb, mem.lastRead || 0)), { senderId: { $ne: me } }, { deleted: { $ne: true } }] });
+  let unread = await MSG.countDocuments({ $and: [...visConds(chat._id, me, Math.max(cb, mem.lastRead || 0)), { senderId: { $ne: me } }, { deleted: { $ne: true } }, { hiddenFor: { $ne: me } }] });
   if (mem.manualUnread) unread = Math.max(1, unread);
   const o = { id: chat._id, kind: chat.kind, lastMessage: last, unread, pinned: !!mem.pinned, muted: !!mem.muted, locked: !!mem.locked, theme: mem.theme == null ? null : mem.theme, disappearingMs: chat.disappearingMs || 0, pinnedMessageId: chat.pinnedMessageId || null, createdAt: chat.createdAt };
   if (chat.kind === 'dm') {
@@ -600,7 +600,7 @@ async function chatsOut(list, req) {
     const mem = memOf(chat, me), cb = mem.clearedBefore || 0, locked = !!mem.locked && !(unl[chat._id] > now());
     const [lm, uc] = await Promise.all([
       locked ? [] : MSG.find({ $and: visConds(chat._id, me, cb) }).sort({ ts: -1, _id: -1 }).limit(1).toArray(),
-      MSG.countDocuments({ $and: [...visConds(chat._id, me, Math.max(cb, mem.lastRead || 0)), { senderId: { $ne: me } }, { deleted: { $ne: true } }] }, { limit: 999 }),
+      MSG.countDocuments({ $and: [...visConds(chat._id, me, Math.max(cb, mem.lastRead || 0)), { senderId: { $ne: me } }, { deleted: { $ne: true } }, { hiddenFor: { $ne: me } }] }, { limit: 999 }),
     ]);
     return { chat, mem, lm: lm[0] || null, uc };
   }));
@@ -626,9 +626,12 @@ api.get('/chats', auth, wrap(async (req, res) => {
   const me = req.user._id;
   const l = await C.find({ members: { $elemMatch: { uid: me, left: { $ne: true } } } }).toArray();
   const vis = l.filter((c) => { const m = memOf(c, me); return c.kind === 'group' || (!m.hidden && c.lastMessageAt); });
-  const out = await chatsOut(vis, req);
-  out.sort((a, b) => (b.pinned - a.pinned) || ((b.lastMessage ? b.lastMessage.ts : b.createdAt) - (a.lastMessage ? a.lastMessage.ts : a.createdAt)));
-  res.json({ items: out, nextCursor: null });
+  // order first (pinned, then most recent activity), then build output for ONE page only
+  const rank = (c) => c.lastMessageAt || c.createdAt || 0, pinned = (c) => (memOf(c, me).pinned ? 1 : 0);
+  vis.sort((a, b) => (pinned(b) - pinned(a)) || (rank(b) - rank(a)));
+  const limit = Math.min(Math.max(+req.query.limit || 30, 1), 100), off = Math.max(0, parseInt(req.query.cursor, 10) || 0);
+  const page = vis.slice(off, off + limit), out = await chatsOut(page, req);
+  res.json({ items: out, nextCursor: off + limit < vis.length ? String(off + limit) : null, total: vis.length, now: now() });
 }));
 api.post('/chats/read-all', auth, wrap(async (req, res) => {
   await C.updateMany({ 'members.uid': req.user._id }, { $set: { 'members.$[m].lastRead': now(), 'members.$[m].manualUnread': false } }, { arrayFilters: [{ 'm.uid': req.user._id }] }); res.json({});
@@ -666,8 +669,8 @@ api.post('/chats/:id/read', auth, wrap(async (req, res) => {
   const q = { chatId: chat._id, senderId: { $ne: me }, ts: { $lte: upTo }, readBy: { $ne: me } };
   if (chat.kind === 'dm') {
     const ids = (await MSG.find(q, { projection: { _id: 1, senderId: 1 } }).limit(200).toArray());
-    if (ids.length) { await MSG.updateMany({ _id: { $in: ids.map((x) => x._id) } }, { $addToSet: { readBy: me, deliveredTo: me } }); emit([...new Set(ids.map((x) => x.senderId))], 'message.status', { chatId: chat._id, messageIds: ids.map((x) => x._id), status: 'read' }); }
-  } else await MSG.updateMany({ chatId: chat._id, senderId: { $ne: me }, ts: { $lte: upTo } }, { $addToSet: { deliveredTo: me } });
+    if (ids.length) { await MSG.updateMany({ _id: { $in: ids.map((x) => x._id) } }, { $addToSet: { readBy: me, deliveredTo: me }, $set: { upd: now() } }); emit([...new Set(ids.map((x) => x.senderId))], 'message.status', { chatId: chat._id, messageIds: ids.map((x) => x._id), status: 'read' }); }
+  } else await MSG.updateMany({ chatId: chat._id, senderId: { $ne: me }, ts: { $lte: upTo }, deliveredTo: { $ne: me } }, { $addToSet: { deliveredTo: me }, $set: { upd: now() } });
   res.json({ unread: 0 });
 }));
 api.post('/chats/:id/unread', auth, wrap(async (req, res) => {
@@ -758,6 +761,8 @@ const thumbOf = (x) => (x && x.kind === 'image' && x.url && x.url.includes('/upl
 function msgOut(m, me, nm, mm, chat) {
   const base = { id: m._id, chatId: m.chatId, senderId: m.senderId, senderName: nm.get(m.senderId) || 'Deleted user', ts: m.ts, kind: m.kind };
   if (m.deleted) return { ...base, kind: 'text', deleted: true };
+  // "Delete for me": this person only gets an empty placeholder (on every device); the other people still see the message.
+  if ((m.hiddenFor || []).includes(me)) return { ...base, kind: 'text', text: '', deleted: false, deletedForMe: true };
   const o = { ...base, text: m.text || '', replyTo: m.replyTo ? { id: m.replyTo.id, senderName: m.replyTo.senderName, preview: m.replyTo.preview } : null, forwarded: !!m.forwarded, reactions: reactOut(m, me), starred: (m.starredBy || []).includes(me), topic: m.topic || null, exp: m.exp || null, deleted: false };
   if (chat && m.senderId === me) o.status = statusOf(m, chat);
   if (m.kind === 'media') o.media = (m.mediaIds || []).map((i) => mm.get(i)).filter(Boolean).map((x) => ({ id: x._id, type: x.kind, url: x.url, poster: x.poster || null, thumb: thumbOf(x), w: x.w || null, h: x.h || null, dur: x.dur || null }));
@@ -819,6 +824,7 @@ async function buildContent(chat, uid, b) {
   return out;
 }
 async function insertMsg(chat, uid, doc) {
+  doc.upd = doc.ts || now();
   try { await MSG.insertOne(doc); } catch (e) { if (e.code === 11000) return { msg: await MSG.findOne({ senderId: uid, clientId: doc.clientId }), dup: true }; throw e; }
   const mids = mediaIdsOf(doc); if (mids.length) await MED.updateMany({ _id: { $in: mids } }, { $set: { attached: true }, $inc: { refs: 1 } });
   await C.updateOne({ _id: chat._id }, { $set: { lastMessageAt: doc.ts } });
@@ -864,13 +870,16 @@ api.get('/chats/:id/messages', auth, wrap(async (req, res) => {
   if (req.query.before) { const c = decCur(req.query.before); conds.push({ $or: [{ ts: { $lt: c.ts } }, { ts: c.ts, _id: { $lt: c.id } }] }); }
   // ?after=<ms>: the app already has older messages saved on the device, so send only what is new (oldest first).
   if (!req.query.before && req.query.beforeTs) conds.push({ ts: { $lte: Math.max(0, +req.query.beforeTs || 0) } }); // paging back from a message the app already saved
-  const asc = !req.query.before && !req.query.beforeTs && req.query.after != null && req.query.after !== '', lim = asc ? 200 : limit;
-  if (asc) conds.push({ ts: { $gt: Math.max(0, +req.query.after || 0) } });
+  const hasSince = req.query.since != null && req.query.since !== '';
+  const asc = !req.query.before && !req.query.beforeTs && (hasSince || (req.query.after != null && req.query.after !== '')), lim = asc ? 200 : limit;
+  // ?since=<ms>: new messages AND messages that changed (deleted for everyone, reactions, votes, read ticks) after that moment.
+  if (asc && hasSince) { const sn = Math.max(0, +req.query.since || 0); conds.push({ $or: [{ upd: { $gt: sn } }, { ts: { $gt: sn } }] }); }
+  else if (asc) conds.push({ ts: { $gt: Math.max(0, +req.query.after || 0) } });
   const l = await MSG.find({ $and: conds }).sort(asc ? { ts: 1, _id: 1 } : { ts: -1, _id: -1 }).limit(lim + 1).toArray();
   const more = l.length > lim; if (more) l.pop();
   const inc = l.filter((m) => m.senderId !== me && !(m.deliveredTo || []).includes(me)).map((m) => m._id);
-  if (inc.length) MSG.updateMany({ _id: { $in: inc } }, { $addToSet: { deliveredTo: me } }).catch(() => {});
-  res.json({ items: await hydrate(l, me, chat), nextCursor: !asc && more ? encCur(l[l.length - 1]) : null, ...(asc ? { more } : {}) });
+  if (inc.length) MSG.updateMany({ _id: { $in: inc } }, { $addToSet: { deliveredTo: me }, $set: { upd: now() } }).catch(() => {});
+  res.json({ items: await hydrate(l, me, chat), nextCursor: !asc && more ? encCur(l[l.length - 1]) : null, now: now(), ...(asc ? { more } : {}) });
 }));
 async function loadMsg(req, id, allowDeleted) {
   const m = await MSG.findOne({ _id: String(id) }), chat = m && (await C.findOne({ _id: m.chatId })), mem = chat && memOf(chat, req.user._id);
@@ -886,10 +895,15 @@ api.post('/chats/:id/messages/delete', auth, wrap(async (req, res) => {
   const b = strictBody(req, ['ids', 'scope']), { chat } = await getChat(req, req.params.id), me = req.user._id;
   if (!Array.isArray(b.ids) || !b.ids.length || b.ids.length > 100 || !['me', 'everyone'].includes(b.scope)) vErr('ids', 'Invalid');
   const ids = [...new Set(b.ids.map(String))], ms = await MSG.find({ _id: { $in: ids }, chatId: chat._id }).toArray();
-  if (b.scope === 'me') { await MSG.updateMany({ _id: { $in: ms.map((m) => m._id) } }, { $addToSet: { hiddenFor: me } }); return res.json({ deleted: ms.map((m) => m._id) }); }
+  if (b.scope === 'me') {
+    await MSG.updateMany({ _id: { $in: ms.map((m) => m._id) } }, { $addToSet: { hiddenFor: me }, $set: { upd: now() } });
+    const fresh = await MSG.find({ _id: { $in: ms.map((m) => m._id) } }).toArray(), out = await hydrate(fresh, me, chat);
+    out.forEach((message) => emit([me], 'message.update', { chatId: chat._id, message })); // my other devices show the placeholder at once
+    return res.json({ deleted: ms.map((m) => m._id) });
+  }
   if (ms.length !== ids.length) fail(404, 'not_found', 'Message not found.');
-  for (const m of ms) { if (m.senderId !== me || m.deleted) fail(403, 'forbidden', 'You can only delete your own messages.'); if (now() - m.ts > DELETE_WINDOW) fail(409, 'message_too_old', 'This message is too old to delete for everyone.'); }
-  await MSG.updateMany({ _id: { $in: ids } }, { $set: { deleted: true, exp: null }, $unset: { text: '', mediaIds: '', voice: '', doc: '', poll: '', event: '', todo: '', replyTo: '', reactions: '', starredBy: '', forwarded: '' } });
+  for (const m of ms) { if (m.senderId !== me || m.deleted) fail(403, 'forbidden', 'You can only delete your own messages.'); if (now() - m.ts > DELETE_WINDOW) fail(409, 'message_too_old', 'Messages can only be deleted within 48 hours of sending.'); }
+  await MSG.updateMany({ _id: { $in: ids } }, { $set: { deleted: true, exp: null, upd: now() }, $unset: { text: '', mediaIds: '', voice: '', doc: '', poll: '', event: '', todo: '', replyTo: '', reactions: '', starredBy: '', forwarded: '' } });
   await releaseMedia(ms.flatMap(mediaIdsOf)); await RM.deleteMany({ messageId: { $in: ids } });
   if (chat.pinnedMessageId && ids.includes(chat.pinnedMessageId)) await C.updateOne({ _id: chat._id }, { $set: { pinnedMessageId: null } });
   tell(chat, 'message.delete', { chatId: chat._id, messageIds: ids });
@@ -921,15 +935,15 @@ api.put('/messages/:id/reaction', auth, rl('react', 60, 60e3, 'user'), wrap(asyn
   const b = strictBody(req, ['emoji']), { m, chat } = await loadMsg(req, req.params.id), me = req.user._id;
   if (b.emoji !== null && !REACTIONS.includes(b.emoji)) vErr('emoji', 'Invalid');
   const cur = (m.reactions || {})[me];
-  if (b.emoji === null || b.emoji === cur) await MSG.updateOne({ _id: m._id }, { $unset: { ['reactions.' + me]: '' } }); else await MSG.updateOne({ _id: m._id }, { $set: { ['reactions.' + me]: b.emoji } });
+  if (b.emoji === null || b.emoji === cur) await MSG.updateOne({ _id: m._id }, { $unset: { ['reactions.' + me]: '' }, $set: { upd: now() } }); else await MSG.updateOne({ _id: m._id }, { $set: { ['reactions.' + me]: b.emoji, upd: now() } });
   const n = await MSG.findOne({ _id: m._id }); await refresh(chat, m._id); res.json({ reactions: reactOut(n, me) });
 }));
 api.get('/messages/:id/reactions', auth, wrap(async (req, res) => {
   const { m } = await loadMsg(req, req.params.id), r = m.reactions || {}, us = await U.find({ _id: { $in: Object.keys(r) } }).toArray();
   res.json({ items: us.map((u) => ({ userId: u._id, name: fullName(u), avatar: u.avatar || null, emoji: r[u._id] })) });
 }));
-api.put('/messages/:id/star', auth, wrap(async (req, res) => { const { m } = await loadMsg(req, req.params.id); await MSG.updateOne({ _id: m._id }, { $addToSet: { starredBy: req.user._id } }); res.json({ starred: true }); }));
-api.delete('/messages/:id/star', auth, wrap(async (req, res) => { const { m } = await loadMsg(req, req.params.id); await MSG.updateOne({ _id: m._id }, { $pull: { starredBy: req.user._id } }); res.json({ starred: false }); }));
+api.put('/messages/:id/star', auth, wrap(async (req, res) => { const { m } = await loadMsg(req, req.params.id); await MSG.updateOne({ _id: m._id }, { $addToSet: { starredBy: req.user._id }, $set: { upd: now() } }); res.json({ starred: true }); }));
+api.delete('/messages/:id/star', auth, wrap(async (req, res) => { const { m } = await loadMsg(req, req.params.id); await MSG.updateOne({ _id: m._id }, { $pull: { starredBy: req.user._id }, $set: { upd: now() } }); res.json({ starred: false }); }));
 api.get('/me/starred', auth, wrap(async (req, res) => {
   const me = req.user._id, q = { starredBy: me, deleted: { $ne: true }, hiddenFor: { $ne: me } }; if (req.query.chatId) q.chatId = String(req.query.chatId);
   const ms = await MSG.find(q).sort({ ts: -1 }).limit(100).toArray(), chats = new Map(), items = [];
@@ -958,7 +972,7 @@ api.put('/messages/:id/poll/votes', auth, wrap(async (req, res) => {
   const b = strictBody(req, ['options']), { m, chat } = await loadMsg(req, req.params.id), me = req.user._id;
   if (m.kind !== 'poll') fail(422, 'validation_error', 'Not a poll.');
   if (!Array.isArray(b.options) || b.options.some((i) => !isInt(i, 0, m.poll.options.length - 1)) || new Set(b.options).size !== b.options.length || (!m.poll.multi && b.options.length > 1)) vErr('options', 'Invalid');
-  if (b.options.length) await MSG.updateOne({ _id: m._id }, { $set: { ['poll.votes.' + me]: b.options } }); else await MSG.updateOne({ _id: m._id }, { $unset: { ['poll.votes.' + me]: '' } });
+  if (b.options.length) await MSG.updateOne({ _id: m._id }, { $set: { ['poll.votes.' + me]: b.options, upd: now() } }); else await MSG.updateOne({ _id: m._id }, { $unset: { ['poll.votes.' + me]: '' }, $set: { upd: now() } });
   const n = await MSG.findOne({ _id: m._id }); await refresh(chat, m._id); res.json((await hydrate([n], me, chat))[0].poll);
 }));
 api.get('/messages/:id/poll/votes', auth, wrap(async (req, res) => {
@@ -969,7 +983,7 @@ api.get('/messages/:id/poll/votes', auth, wrap(async (req, res) => {
 api.put('/messages/:id/event/rsvp', auth, wrap(async (req, res) => {
   const b = strictBody(req, ['answer']), { m, chat } = await loadMsg(req, req.params.id), me = req.user._id;
   if (m.kind !== 'event') fail(422, 'validation_error', 'Not an event.'); if (![null, 'go', 'no'].includes(b.answer)) vErr('answer', 'Invalid');
-  if (b.answer) await MSG.updateOne({ _id: m._id }, { $set: { ['event.rsvp.' + me]: b.answer } }); else await MSG.updateOne({ _id: m._id }, { $unset: { ['event.rsvp.' + me]: '' } });
+  if (b.answer) await MSG.updateOne({ _id: m._id }, { $set: { ['event.rsvp.' + me]: b.answer, upd: now() } }); else await MSG.updateOne({ _id: m._id }, { $unset: { ['event.rsvp.' + me]: '' }, $set: { upd: now() } });
   const n = await MSG.findOne({ _id: m._id }); await refresh(chat, m._id); res.json((await hydrate([n], me, chat))[0].event);
 }));
 api.get('/messages/:id/event/rsvps', auth, wrap(async (req, res) => {
@@ -980,7 +994,7 @@ api.get('/messages/:id/event/rsvps', auth, wrap(async (req, res) => {
 api.put('/messages/:id/todo/items/:index', auth, wrap(async (req, res) => {
   const b = strictBody(req, ['done']), { m, chat } = await loadMsg(req, req.params.id), i = +req.params.index;
   if (m.kind !== 'todo' || !isInt(i, 0, m.todo.items.length - 1) || typeof b.done !== 'boolean') vErr('index', 'Invalid');
-  await MSG.updateOne({ _id: m._id }, { $set: { ['todo.items.' + i + '.doneBy']: b.done ? req.user._id : null, ['todo.items.' + i + '.doneAt']: b.done ? now() : null } });
+  await MSG.updateOne({ _id: m._id }, { $set: { ['todo.items.' + i + '.doneBy']: b.done ? req.user._id : null, ['todo.items.' + i + '.doneAt']: b.done ? now() : null, upd: now() } });
   const n = await MSG.findOne({ _id: m._id }); await refresh(chat, m._id); res.json((await hydrate([n], req.user._id, chat))[0].todo);
 }));
 
@@ -1437,7 +1451,7 @@ function startWs(server) {
           emit(live(c).filter((m) => m.uid !== uid).map((m) => m.uid), 'typing', c.kind === 'dm' ? { chatId: c._id, userId: uid, on: !!d.on } : { chatId: c._id, on: !!d.on });
         } else if (f.t === 'ack') {
           const m = await MSG.findOne({ _id: String(d.messageId) }); if (!m || m.senderId === uid) return; const c = await C.findOne({ _id: m.chatId }); if (!c || !memOf(c, uid)) return;
-          await MSG.updateOne({ _id: m._id }, { $addToSet: { deliveredTo: uid } }); emit([m.senderId], 'message.status', { chatId: c._id, messageIds: [m._id], status: 'delivered' });
+          await MSG.updateOne({ _id: m._id }, { $addToSet: { deliveredTo: uid }, $set: { upd: now() } }); emit([m.senderId], 'message.status', { chatId: c._id, messageIds: [m._id], status: 'delivered' });
         }
       } catch (e) { logErr('ws', e); }
     });
