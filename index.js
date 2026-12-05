@@ -37,7 +37,7 @@ const CONFIG = {
   // and so is a page opened straight from disk (file://, which browsers send as the origin "null").
   // Put your hosted front-end here, e.g. 'https://your-site.netlify.app'. You can also set ALLOWED_ORIGINS on Render
   // as a comma separated list instead of editing this file.
-  ALLOWED_ORIGINS: ['http://localhost:3000', 'http://localhost:5500', 'http://127.0.0.1:5500', 'http://localhost:8080']
+  ALLOWED_ORIGINS: ['http://localhost:3000', 'http://localhost:5500', 'http://127.0.0.1:5500', 'http://localhost:8080', 'https://zoviento.onrender.com']
     .concat(String(process.env.ALLOWED_ORIGINS || '').split(',').map((x) => x.trim()).filter(Boolean)),
   APP_URL: 'https://pinkgrey.chat', // used only to build group invite links; change to your front-end URL
   STORY_TTL_HOURS: 24,
